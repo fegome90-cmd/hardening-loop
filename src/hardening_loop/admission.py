@@ -1,5 +1,10 @@
 """Knowledge Admission Gate — Governs transition from empirical findings to accepted rules."""
 
+import json
+import os
+import tempfile
+from typing import Any
+
 import yaml
 
 from .models import (
@@ -11,12 +16,45 @@ from .models import (
     RuleProposal,
     utc_now_iso,
 )
+from .schema_validator import SchemaValidationError, SchemaValidator
 
 
 class KnowledgeAdmissionError(RuntimeError):
     """Raised when an illegal knowledge promotion is attempted."""
 
     pass
+
+
+def validate_candidate_batch(payload: Any) -> list[dict[str, Any]]:
+    """Validate every item in a single candidate or a non-empty candidate batch."""
+    items = payload if isinstance(payload, list) else [payload]
+    if not items:
+        raise SchemaValidationError("knowledge_candidate", ["Candidate batch must not be empty"])
+    for index, item in enumerate(items, start=1):
+        try:
+            SchemaValidator.validate_or_raise("knowledge_candidate", item)
+        except SchemaValidationError as exc:
+            raise SchemaValidationError(
+                "knowledge_candidate", [f"Candidate {index}: {message}" for message in exc.errors]
+            ) from exc
+    return items
+
+
+def write_review_receipt(path: str, decision: dict[str, Any]) -> None:
+    """Publish one complete receipt without replacing an earlier decision."""
+    with tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=os.path.dirname(path), prefix=".review-", delete=False
+    ) as pending:
+        temporary_path = pending.name
+        try:
+            json.dump(decision, pending, indent=2, sort_keys=True, ensure_ascii=False)
+            pending.flush()
+            os.fsync(pending.fileno())
+            pending.close()
+            # A same-directory hard link atomically publishes, failing if path already exists.
+            os.link(temporary_path, path)
+        finally:
+            os.unlink(temporary_path)
 
 
 class KnowledgeAdmissionGate:
@@ -91,7 +129,10 @@ class KnowledgeAdmissionGate:
 
     @staticmethod
     def load_candidate_yaml(yaml_content: str) -> KnowledgeCandidate:
-        raw = yaml.safe_load(yaml_content)
+        return KnowledgeAdmissionGate.candidate_from_dict(yaml.safe_load(yaml_content))
+
+    @staticmethod
+    def candidate_from_dict(raw: dict[str, Any]) -> KnowledgeCandidate:
         f_raw = raw["finding"]
         r_raw = raw["rule_proposal"]
         finding = Finding(

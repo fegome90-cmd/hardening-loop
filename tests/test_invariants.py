@@ -1,12 +1,16 @@
 """Ontological invariant and hermetic reproducibility tests for the Hardening Loop."""
 
+import json
 import os
 import tempfile
 
 import pytest
 
+from hardening_loop.cli import main
 from hardening_loop.models import (
     HardeningState,
+    PhaseName,
+    VerificationStatus,
     compute_canonical_directory_digest,
 )
 from hardening_loop.runner import HardeningRunner
@@ -102,3 +106,70 @@ def test_envelope_provenance_schema_fields(tmp_path):
         assert "execution_context_hash" in c
         assert len(c["execution_context_hash"]) == 64
         assert c["method_version"] == "v0.3"
+
+
+@pytest.mark.parametrize("phase", ["verify", "all"])
+def test_cli_blocks_verify_without_python(tmp_path, capsys, phase):
+    if phase == "verify":
+        target = tmp_path / "data.json"
+        target.write_text("{}", encoding="utf-8")
+    else:
+        target = tmp_path / "target"
+        target.mkdir()
+        (target / "notes.txt").write_text("{}", encoding="utf-8")
+    code = main(
+        [
+            "run",
+            "--target",
+            str(target),
+            "--phase",
+            phase,
+            "--workspace-root",
+            str(tmp_path),
+            "--output",
+            str(tmp_path / "evidence"),
+            "--json",
+        ]
+    )
+    assert code == 1
+    payload = json.loads(capsys.readouterr().out)
+    if phase == "all":
+        assert payload["final_status"] == "FAIL"
+        assert [e["canonical_evidence"]["phase"] for e in payload["envelopes"]] == [
+            "question",
+            "delete",
+            "simplify",
+            "verify",
+        ]
+        assert not (tmp_path / "evidence" / "knowledge_candidate.yaml").exists()
+        payload = payload["envelopes"][-1]
+    assert payload["runtime_receipt"]["status"] == "BLOCKED"
+    assert payload["canonical_evidence"]["artifact_payload"]["total_files_audited"] == 0
+
+
+@pytest.mark.parametrize("status", [VerificationStatus.FAIL, VerificationStatus.BLOCKED])
+@pytest.mark.parametrize(
+    ("phase", "state"),
+    [
+        (PhaseName.SIMPLIFY, HardeningState.AUDITING),
+        (PhaseName.VERIFY, HardeningState.PATCH_PROPOSED),
+        (PhaseName.CODIFY, HardeningState.VERIFIED),
+    ],
+)
+def test_failed_phase_preserves_last_state(tmp_path, monkeypatch, phase, state, status):
+    target = tmp_path / "target.py"
+    target.write_text("def sample(): return 1\n", encoding="utf-8")
+    runner = HardeningRunner(str(target), str(tmp_path / "evidence"), str(tmp_path))
+
+    def stub_phase(target_path, context):
+        return {}, ["Synthetic phase result"], status
+
+    monkeypatch.setattr(runner.phases[phase], "execute", stub_phase)
+    envelopes = runner.run_all()
+    assert envelopes[-1].phase == phase
+    assert envelopes[-1].status == status
+    assert runner.work_unit.state == state
+    if phase == PhaseName.CODIFY:
+        assert (tmp_path / "evidence" / "knowledge_candidate.yaml").read_text(encoding="utf-8").strip() == "[]"
+    else:
+        assert not (tmp_path / "evidence" / "knowledge_candidate.yaml").exists()

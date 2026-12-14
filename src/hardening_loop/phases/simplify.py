@@ -5,7 +5,7 @@ import os
 from typing import Any
 
 from ..models import PhaseName, VerificationStatus
-from .base import BasePhase
+from .base import BasePhase, collect_sources
 
 
 def _collect_direct_returns(node: ast.AST) -> list[ast.Return]:
@@ -81,28 +81,6 @@ class SimplifyPhase(BasePhase):
     def __init__(self):
         super().__init__(name=PhaseName.SIMPLIFY)
 
-    def _collect_sources(self, target_path: str) -> tuple[dict[str, str], list[str]]:
-        sources = {}
-        errors = []
-        if os.path.isfile(target_path):
-            try:
-                with open(target_path, encoding="utf-8") as f:
-                    sources[target_path] = f.read()
-            except (UnicodeDecodeError, OSError) as e:
-                errors.append(f"Failed to read {target_path}: {e}")
-        elif os.path.isdir(target_path):
-            for root, dirs, files in os.walk(target_path):
-                dirs.sort()
-                for file in sorted(files):
-                    if file.endswith(".py"):
-                        full_path = os.path.join(root, file)
-                        try:
-                            with open(full_path, encoding="utf-8") as f:
-                                sources[full_path] = f.read()
-                        except (UnicodeDecodeError, OSError) as e:
-                            errors.append(f"Failed to read {full_path}: {e}")
-        return sources, errors
-
     def execute(
         self, target_path: str, context: dict[str, Any]
     ) -> tuple[dict[str, Any], list[str], VerificationStatus]:
@@ -110,7 +88,7 @@ class SimplifyPhase(BasePhase):
         if not os.path.exists(target_path):
             return {"error": f"Target {target_path} not found"}, ["Target missing"], VerificationStatus.FAIL
 
-        sources, read_errors = self._collect_sources(target_path)
+        sources, read_errors = collect_sources(target_path)
         if read_errors:
             return (
                 {"error": f"Failed to read sources: {'; '.join(read_errors)}"},
@@ -155,12 +133,13 @@ class SimplifyPhase(BasePhase):
                             "return_type": return_type,
                             "status": "ANALYZED",
                             "observation": f"Inferred contract: ({', '.join(args)}) -> {return_type}",
-                            "breaking_change": False,
+                            "breaking_change": None,
                         }
                     )
 
         checks.append(f"Parsed and analyzed {len(functions)} function definitions across {len(sources)} file(s)")
 
+        summary = "Inventoried function signatures and inferred return types; compatibility not verified."
         payload = {
             "target": target_path,
             "total_files_audited": len(sources),
@@ -168,9 +147,9 @@ class SimplifyPhase(BasePhase):
             "interfaces_audited": len(functions),
             "functions": functions[:50],
             "contract_analysis": contract_analysis[:50],
-            "interface_breaking_changes_detected": 0,
-            "simplification_summary": "Audited function signatures and inferred return types without breaking structural syntax.",
+            "interface_breaking_changes_detected": None,
+            "simplification_summary": summary,
         }
-        checks.append(f"Audited {len(functions)} functions without introducing interface breaking changes")
+        checks.append(summary)
         status = VerificationStatus.PASS
         return payload, checks, status

@@ -829,10 +829,10 @@ def test_t35_canonical_candidate_identity_clock_independent(tmp_path):
     """T35: Canonical evidence output_hash is clock-independent and hermetically deterministic."""
     phase = CodifyPhase()
     ctx = {
-        "evidence_ids": ["evi-99998888"],
         "deletion_candidates": [
             {
                 "target": "os_system",
+                "evidence_id": "evi-99998888",
                 "location": "app.py:10",
                 "rationale": "Unsafe shell invocation",
                 "action": "DELETE",
@@ -872,6 +872,99 @@ def test_t36_terminal_persistence_failure_remains_observable(tmp_path, monkeypat
 
     # Assert chained persistence error is observable
     assert "terminal evidence persistence failed" in str(exc_info.value)
+
+
+@pytest.mark.parametrize(
+    ("suffix", "persistent_failure", "expected_attempts"),
+    [
+        (".py", False, ["PASS", "FAIL"]),
+        (".py", True, ["PASS", "FAIL"]),
+        (".txt", False, ["FAIL", "FAIL"]),
+    ],
+)
+def test_manifest_write_failure_does_not_publish_success(
+    tmp_path, monkeypatch, suffix, persistent_failure, expected_attempts
+):
+    target = tmp_path / f"target{suffix}"
+    target.write_text("value = 1\n", encoding="utf-8")
+    out_dir = tmp_path / "evidence"
+    canonical = out_dir / "evidence_manifest.json"
+    runner = HardeningRunner(target_path=str(target), output_dir=str(out_dir), workspace_root=str(tmp_path))
+    original_dump = json.dump
+    attempts = []
+    exposed = []
+
+    def fail_manifest_dump(obj, stream, *args, **kwargs):
+        if isinstance(obj, dict) and obj.get("schema_version") == "hardening-loop.manifest.v0.2":
+            attempts.append(obj["final_status"])
+            if len(attempts) == 1 or persistent_failure:
+                stream.write("{")
+                stream.flush()
+                exposed.append(canonical.exists())
+                raise OSError("synthetic manifest write failure")
+        return original_dump(obj, stream, *args, **kwargs)
+
+    monkeypatch.setattr(json, "dump", fail_manifest_dump)
+    error_type = RuntimeError if persistent_failure else OSError
+    with pytest.raises(error_type, match="synthetic manifest write failure"):
+        runner.run_all()
+
+    assert attempts == expected_attempts
+    assert exposed and not any(exposed)
+    assert not list(out_dir.glob(".evidence_manifest.*"))
+    rows = (out_dir / "telemetry.jsonl").read_text(encoding="utf-8").splitlines()
+    names = [json.loads(row)["event_name"] for row in rows]
+    assert "hardening_run_completed" not in names
+    assert "hardening_manifest_written" not in names
+    assert names.count("hardening_run_failed") == 1
+    if persistent_failure:
+        assert not canonical.exists()
+    else:
+        assert json.loads(canonical.read_text(encoding="utf-8"))["final_status"] == "FAIL"
+        assert main(["inspect", str(out_dir), "--workspace-root", str(tmp_path), "--json"]) == 0
+
+
+def test_wal_close_failure_does_not_replace_manifest_error(tmp_path, monkeypatch, caplog):
+    target = tmp_path / "clean.py"
+    target.write_text("value = 1\n", encoding="utf-8")
+    runner = HardeningRunner(
+        target_path=str(target), output_dir=str(tmp_path / "evidence"), workspace_root=str(tmp_path)
+    )
+    write_manifest = runner._write_manifest
+    close = runner.emitter.close
+
+    def fail_initial_manifest(status):
+        if status == "PASS":
+            raise OSError("primary manifestation failure")
+        return write_manifest(status)
+
+    def fail_close():
+        close()
+        raise OSError("secondary WAL close failure")
+
+    monkeypatch.setattr(runner, "_write_manifest", fail_initial_manifest)
+    monkeypatch.setattr(runner.emitter, "close", fail_close)
+    with pytest.raises(OSError, match="primary manifestation failure"):
+        runner.run_all()
+    assert "secondary WAL close failure" in caplog.text
+
+
+def test_verified_manifest_is_the_success_record(tmp_path, capsys):
+    target = tmp_path / "clean.py"
+    target.write_text("def increment(value: int) -> int:\n    return value + 1\n", encoding="utf-8")
+    out_dir = tmp_path / "evidence"
+    assert (
+        main(["run", "--target", str(target), "--output", str(out_dir), "--workspace-root", str(tmp_path), "--json"])
+        == 0
+    )
+    output = json.loads(capsys.readouterr().out)
+    assert output == json.loads((out_dir / "evidence_manifest.json").read_text(encoding="utf-8"))
+    assert output["final_status"] == "PASS"
+    rows = (out_dir / "telemetry.jsonl").read_text(encoding="utf-8").splitlines()
+    names = [json.loads(row)["event_name"] for row in rows]
+    assert not {"hardening_run_completed", "hardening_manifest_written", "hardening_run_failed"} & set(names)
+    assert main(["inspect", str(out_dir), "--workspace-root", str(tmp_path), "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["integrity_status"] == "INTEGRITY_PASS"
 
 
 def test_t37_zero_byte_owned_artifact_raises_value_error(tmp_path):
@@ -1025,4 +1118,3 @@ def test_t42_inspect_empty_envelopes_terminal_failure_consistency(tmp_path, monk
     exit_code = main(["inspect", str(out_dir), "--workspace-root", str(tmp_path)])
     assert exit_code == 0, f"Inspect failed: stdout={out_buf.getvalue()}, stderr={err_buf.getvalue()}"
     assert "INTEGRITY_PASS" in out_buf.getvalue()
-

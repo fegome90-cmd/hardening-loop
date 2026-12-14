@@ -4,6 +4,7 @@ import abc
 import ast
 import os
 import time
+from collections.abc import Iterator
 from typing import Any
 
 from ..models import (
@@ -18,6 +19,31 @@ from ..models import (
     utc_now_iso,
 )
 from ..schema_validator import SchemaValidator
+
+
+def collect_sources(target_path: str, *, python_only_file: bool = False) -> tuple[dict[str, str], list[str]]:
+    """Read files in stable order and report any incomplete directory traversal."""
+    errors: list[str] = []
+
+    def files() -> Iterator[str]:
+        if os.path.isfile(target_path):
+            if not python_only_file or target_path.endswith(".py"):
+                yield target_path
+        elif os.path.isdir(target_path):
+            for root, directories, names in os.walk(target_path, onerror=lambda e: errors.append(str(e))):
+                directories.sort()
+                for name in sorted(names):
+                    if name.endswith(".py"):
+                        yield os.path.join(root, name)
+
+    sources = {}
+    for path in files():
+        try:
+            with open(path, encoding="utf-8") as source:
+                sources[path] = source.read()
+        except (UnicodeDecodeError, OSError) as exc:
+            errors.append(f"Failed to read {path}: {exc}")
+    return sources, errors
 
 
 def is_internal_framework_target(target_path: str) -> bool:

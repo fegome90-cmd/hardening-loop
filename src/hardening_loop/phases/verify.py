@@ -7,7 +7,7 @@ import time
 from typing import Any
 
 from ..models import PhaseName, VerificationStatus
-from .base import BasePhase, find_subprocess_calls, is_internal_framework_target
+from .base import BasePhase, collect_sources, find_subprocess_calls, is_internal_framework_target
 
 
 class VerifyPhase(BasePhase):
@@ -15,28 +15,6 @@ class VerifyPhase(BasePhase):
 
     def __init__(self):
         super().__init__(name=PhaseName.VERIFY)
-
-    def _collect_sources(self, target_path: str) -> tuple[dict[str, str], list[str]]:
-        sources = {}
-        errors = []
-        if os.path.isfile(target_path):
-            try:
-                with open(target_path, encoding="utf-8") as f:
-                    sources[target_path] = f.read()
-            except (UnicodeDecodeError, OSError) as e:
-                errors.append(f"Failed to read {target_path}: {e}")
-        elif os.path.isdir(target_path):
-            for root, dirs, files in os.walk(target_path):
-                dirs.sort()
-                for file in sorted(files):
-                    if file.endswith(".py"):
-                        full_path = os.path.join(root, file)
-                        try:
-                            with open(full_path, encoding="utf-8") as f:
-                                sources[full_path] = f.read()
-                        except (UnicodeDecodeError, OSError) as e:
-                            errors.append(f"Failed to read {full_path}: {e}")
-        return sources, errors
 
     def execute(
         self, target_path: str, context: dict[str, Any]
@@ -49,12 +27,26 @@ class VerifyPhase(BasePhase):
                 VerificationStatus.FAIL,
             )
 
-        sources, read_errors = self._collect_sources(target_path)
+        sources, read_errors = collect_sources(target_path, python_only_file=True)
         if read_errors:
             return (
                 {"error": f"Failed to read sources: {'; '.join(read_errors)}"},
                 ["Source reading error (fail-closed)"],
                 VerificationStatus.FAIL,
+            )
+
+        if not sources:
+            reason = "No Python source files found; verification was not performed"
+            return (
+                {
+                    "target": target_path,
+                    "error": reason,
+                    "total_files_audited": 0,
+                    "total_ast_nodes_visited": 0,
+                    "total_lines_of_code": 0,
+                },
+                [reason],
+                VerificationStatus.BLOCKED,
             )
 
         checks.append(f"Loaded {len(sources)} source file(s) for verification gate")
@@ -235,9 +227,7 @@ class VerifyPhase(BasePhase):
         # Determine Fail-Closed status
         if security_failures:
             status = VerificationStatus.FAIL
-            checks.append(
-                f"[FAIL-CLOSED] Verification gate failed with {len(security_failures)} security violation(s)"
-            )
+            checks.append(f"[FAIL-CLOSED] Verification gate failed with {len(security_failures)} security violation(s)")
         elif failed_checks:
             status = VerificationStatus.WARN
             checks.append(

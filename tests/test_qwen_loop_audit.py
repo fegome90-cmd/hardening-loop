@@ -3,7 +3,7 @@
 import json
 import os
 
-from hardening_loop.models import HardeningState
+from hardening_loop.models import HardeningState, PhaseName, VerificationStatus
 from hardening_loop.runner import HardeningRunner
 
 
@@ -46,7 +46,16 @@ def test_qwen_tool_loop_full_hardening_cycle(tmp_path):
     assert os.path.exists(contract_file)
     with open(contract_file) as f:
         contract_data = json.load(f)
-    assert contract_data["interface_breaking_changes_detected"] == 0
+    simplify = next(envelope for envelope in envelopes if envelope.phase is PhaseName.SIMPLIFY)
+    serialized = json.loads(json.dumps(simplify.to_dict()))
+    assert contract_data == serialized["canonical_evidence"]["artifact_payload"]
+    assert simplify.status is VerificationStatus.PASS
+    assert contract_data["interfaces_audited"] >= 1
+    assert contract_data["contract_analysis"]
+    assert contract_data["interface_breaking_changes_detected"] is None
+    assert all(item["breaking_change"] is None for item in contract_data["contract_analysis"])
+    assert "compatibility not verified" in contract_data["simplification_summary"].lower()
+    assert any("compatibility not verified" in check.lower() for check in simplify.runtime.checks)
 
     # 4. Verify VERIFY phase
     test_res_file = os.path.join(out_dir, "test_results.json")
@@ -72,3 +81,41 @@ def test_qwen_tool_loop_full_hardening_cycle(tmp_path):
     wu_file = os.path.join(out_dir, "work_unit.json")
     assert os.path.exists(manifest_file)
     assert os.path.exists(wu_file)
+
+
+def test_simplify_without_signatures_still_has_no_compatibility_verdict(tmp_path):
+    target = tmp_path / "constants.py"
+    target.write_text("SETTINGS = 1\n", encoding="utf-8")
+    out_dir = tmp_path / "evidence"
+    runner = HardeningRunner(target_path=str(target), output_dir=str(out_dir), workspace_root=str(tmp_path))
+
+    envelopes = runner.run_all()
+    assert any(envelope.phase is PhaseName.VERIFY for envelope in envelopes)
+    contract = json.loads((out_dir / "contract_diff.json").read_text(encoding="utf-8"))
+    assert contract["total_files_audited"] == 1
+    assert contract["interfaces_audited"] == 0
+    assert contract["contract_analysis"] == []
+    assert contract["interface_breaking_changes_detected"] is None
+
+
+def test_clean_cycle_stays_verified_when_codify_has_no_candidates(tmp_path):
+    target = tmp_path / "clean.py"
+    target.write_text("def f() -> int:\n    return 1\n", encoding="utf-8")
+    runner = HardeningRunner(str(target), str(tmp_path / "evidence"), str(tmp_path))
+    envelopes = runner.run_all()
+    assert [envelope.status for envelope in envelopes] == [VerificationStatus.PASS] * 5
+    assert envelopes[-1].artifact.payload["admission_record"]["admission_status"] == "NONE"
+    assert runner.work_unit.state == HardeningState.VERIFIED
+
+
+def test_runner_codify_does_not_treat_caller_input_as_upstream_observation(tmp_path):
+    target = tmp_path / "clean.py"
+    target.write_text("def f() -> int:\n    return 1\n", encoding="utf-8")
+    runner = HardeningRunner(str(target), str(tmp_path / "evidence"), str(tmp_path))
+    envelope = runner.run_phase(
+        PhaseName.CODIFY,
+        {"challenged_requirements": [{"id": "EXAMPLE", "statement": "synthetic", "evidence_id": "evi-1234567890ab"}]},
+    )
+    assert envelope.status == VerificationStatus.PASS
+    assert envelope.artifact.payload["candidates"] == []
+    runner.emitter.close()

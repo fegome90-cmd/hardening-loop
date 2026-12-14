@@ -6,7 +6,7 @@ import re
 from typing import Any
 
 from ..models import PhaseName, RequirementType, VerificationStatus
-from .base import BasePhase, find_subprocess_calls
+from .base import BasePhase, collect_sources, find_subprocess_calls
 
 
 class QuestionPhase(BasePhase):
@@ -14,28 +14,6 @@ class QuestionPhase(BasePhase):
 
     def __init__(self):
         super().__init__(name=PhaseName.QUESTION)
-
-    def _collect_sources(self, target_path: str) -> tuple[dict[str, str], list[str]]:
-        sources = {}
-        errors = []
-        if os.path.isfile(target_path):
-            try:
-                with open(target_path, encoding="utf-8") as f:
-                    sources[target_path] = f.read()
-            except (UnicodeDecodeError, OSError) as e:
-                errors.append(f"Failed to read {target_path}: {e}")
-        elif os.path.isdir(target_path):
-            for root, dirs, files in os.walk(target_path):
-                dirs.sort()
-                for file in sorted(files):
-                    if file.endswith(".py"):
-                        full_path = os.path.join(root, file)
-                        try:
-                            with open(full_path, encoding="utf-8") as f:
-                                sources[full_path] = f.read()
-                        except (UnicodeDecodeError, OSError) as e:
-                            errors.append(f"Failed to read {full_path}: {e}")
-        return sources, errors
 
     @staticmethod
     def _build_scope_map(tree: ast.AST) -> dict[ast.AST, str]:
@@ -66,7 +44,7 @@ class QuestionPhase(BasePhase):
                 VerificationStatus.FAIL,
             )
 
-        sources, read_errors = self._collect_sources(target_path)
+        sources, read_errors = collect_sources(target_path)
         if read_errors:
             return (
                 {"error": f"Failed to read sources: {'; '.join(read_errors)}"},

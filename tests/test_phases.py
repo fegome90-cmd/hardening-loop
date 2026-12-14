@@ -62,6 +62,8 @@ def test_delete_phase(temp_target):
         assert payload["deletion_candidates_count"] >= 2
         assert "diff_patch" in payload
         assert "rollback_reference" in payload
+        assert payload["diff_patch"] == ""
+        assert "No patch or rollback was executed" in envelope.runtime.checks
 
 
 def test_simplify_phase(temp_target):
@@ -89,10 +91,10 @@ def test_codify_phase(temp_target):
     phase = CodifyPhase()
     with tempfile.TemporaryDirectory() as out_dir:
         ctx = {
-            "evidence_ids": ["evi-11112222"],
             "deletion_candidates": [
                 {
                     "target": "os_system_invocation",
+                    "evidence_id": "evi-11112222",
                     "location": "temp_target.py:25",
                     "rationale": "Direct invocation of shell binary",
                     "action": "REPLACE",
@@ -106,3 +108,50 @@ def test_codify_phase(temp_target):
         payload = envelope.artifact.payload
         assert payload["candidates_count"] >= 1
         assert payload["admission_record"]["admission_status"] == "PENDING_REVIEW"
+
+
+@pytest.mark.parametrize("name", ["notes.txt", "data.json"])
+def test_verify_blocks_unsupported_sources(tmp_path, name):
+    target = tmp_path / name
+    target.write_text("{}", encoding="utf-8")
+    envelope = VerifyPhase().run(str(target), {}, str(tmp_path))
+    assert envelope.status == VerificationStatus.BLOCKED
+    assert envelope.artifact.payload["total_files_audited"] == 0
+
+
+def test_codify_does_not_invent_findings_on_its_own_code():
+    from hardening_loop.phases import codify
+
+    payload, _, status = CodifyPhase().execute(str(codify.__file__), {})
+    assert status == VerificationStatus.PASS
+    assert payload["candidates"] == []
+    assert payload["admission_record"]["admission_status"] == "NONE"
+
+
+def test_directory_inventory_reports_incomplete_traversal(tmp_path, monkeypatch):
+    (tmp_path / "valid.py").write_text("def f():\n    return 1\n", encoding="utf-8")
+    unreadable = tmp_path / "sub"
+    unreadable.mkdir()
+    real_scandir = os.scandir
+
+    def selective_scandir(path):
+        if os.fspath(path) == str(unreadable):
+            raise PermissionError(13, "Synthetic access failure", str(unreadable))
+        return real_scandir(path)
+
+    monkeypatch.setattr(os, "scandir", selective_scandir)
+    for phase in (QuestionPhase(), DeletePhase(), SimplifyPhase(), VerifyPhase()):
+        payload, _, status = phase.execute(str(tmp_path), {})
+        assert status == VerificationStatus.FAIL
+        assert "Synthetic access failure" in payload["error"]
+
+
+def test_directory_inventory_ignores_non_python_files(tmp_path):
+    (tmp_path / "notes.txt").write_bytes(b"\xff")
+    (tmp_path / "z.py").write_text("z: int = 2\n", encoding="utf-8")
+    (tmp_path / "a.py").write_text("a: int = 1\n", encoding="utf-8")
+    from hardening_loop.phases.base import collect_sources
+
+    sources, errors = collect_sources(str(tmp_path))
+    assert errors == []
+    assert [os.path.basename(path) for path in sources] == ["a.py", "z.py"]

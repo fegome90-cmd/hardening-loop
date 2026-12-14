@@ -1,13 +1,12 @@
 """Phase 2: DELETE HARNESS — Identify unnecessary complexity and dead harnesses with exact attribution."""
 
 import ast
-import difflib
 import os
 import re
 from typing import Any
 
 from ..models import PhaseName, VerificationStatus, compute_target_hash
-from .base import BasePhase, find_subprocess_calls, is_internal_framework_target
+from .base import BasePhase, collect_sources, find_subprocess_calls, is_internal_framework_target
 
 
 class DeletePhase(BasePhase):
@@ -16,28 +15,6 @@ class DeletePhase(BasePhase):
     def __init__(self):
         super().__init__(name=PhaseName.DELETE)
 
-    def _collect_sources(self, target_path: str) -> tuple[dict[str, str], list[str]]:
-        sources = {}
-        errors = []
-        if os.path.isfile(target_path):
-            try:
-                with open(target_path, encoding="utf-8") as f:
-                    sources[target_path] = f.read()
-            except (UnicodeDecodeError, OSError) as e:
-                errors.append(f"Failed to read {target_path}: {e}")
-        elif os.path.isdir(target_path):
-            for root, dirs, files in os.walk(target_path):
-                dirs.sort()
-                for file in sorted(files):
-                    if file.endswith(".py"):
-                        full_path = os.path.join(root, file)
-                        try:
-                            with open(full_path, encoding="utf-8") as f:
-                                sources[full_path] = f.read()
-                        except (UnicodeDecodeError, OSError) as e:
-                            errors.append(f"Failed to read {full_path}: {e}")
-        return sources, errors
-
     def execute(
         self, target_path: str, context: dict[str, Any]
     ) -> tuple[dict[str, Any], list[str], VerificationStatus]:
@@ -45,7 +22,7 @@ class DeletePhase(BasePhase):
         if not os.path.exists(target_path):
             return {"error": f"Target {target_path} not found"}, ["Target missing"], VerificationStatus.FAIL
 
-        sources, read_errors = self._collect_sources(target_path)
+        sources, read_errors = collect_sources(target_path)
         if read_errors:
             return (
                 {"error": f"Failed to read sources: {'; '.join(read_errors)}"},
@@ -158,25 +135,13 @@ class DeletePhase(BasePhase):
                         }
                     )
 
-        # Generate sample diff for target
-        target_file = target_path if os.path.isfile(target_path) else next(iter(sources.keys()), target_path)
-        original_sample = sources.get(target_file, "")
-        diff = "".join(
-            difflib.unified_diff(
-                original_sample.splitlines(keepends=True),
-                original_sample.splitlines(keepends=True),
-                fromfile=f"a/{os.path.basename(target_file)}",
-                tofile=f"b/{os.path.basename(target_file)}",
-            )
-        )
-
         payload = {
             "target": target_path,
             "total_files_scanned": len(sources),
             "total_ast_nodes_visited": total_ast_nodes,
             "deletion_candidates": deletion_candidates,
             "deletion_candidates_count": len(deletion_candidates),
-            "diff_patch": diff,
+            "diff_patch": "",  # Compatibility placeholder; this phase only reports findings.
             "rollback_reference": {
                 "original_target_hash": compute_target_hash(target_path),
                 "target_path": target_path,
@@ -184,6 +149,9 @@ class DeletePhase(BasePhase):
         }
 
         checks.append(f"Identified {len(deletion_candidates)} deletion candidates with exact location attribution")
-        checks.append("Generated deterministic rollback reference")
+        checks.append("No patch or rollback was executed")
+        checks.append(
+            "The empty patch is a compatibility placeholder; the rollback reference identifies the input only"
+        )
         status = VerificationStatus.PASS
         return payload, checks, status

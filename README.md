@@ -15,7 +15,7 @@ Implementa operativamente el ciclo de 5 pasos de **Musk / Zechner** integrado co
 
 ## 🏗️ Invariantes de Orden Cero & Filosofía
 
-1. **Prohibición de Auto-Admisión (Leyes VIII y XII):** Ningún agente puede auto-aprobar o promover reglas al estado canónico. Todo aprendizaje exige revisión y firma humana explícita en la [Aduana de Conocimiento](src/hardening_loop/admission.py).
+1. **Prohibición de Auto-Admisión (Leyes VIII y XII):** Ningún agente puede auto-aprobar o promover reglas al estado canónico. Toda promoción canónica requiere revisión humana acreditada fuera de este CLI. La [Aduana de Conocimiento](src/hardening_loop/admission.py) registra una decisión local con identidad declarada, no una firma ni una publicación.
 2. **Principio Fail-Closed (Ley VIII):** Si un hash SHA-256 no coincide, un schema JSON falla o un test no pasa, el sistema **aborta inmediatamente** en modo seguro. Cero degradación silenciosa.
 3. **Señales antes que Relato (Ley XI):** Toda mutación produce un [EvidenceEnvelope](src/hardening_loop/models.py) inmutable indexado por hashes SHA-256 de entrada y salida. Las explicaciones en lenguaje natural sin evidencia verificable carecen de validez.
 4. **Anti-Ferrari / Simplicidad (Ley III):** Arquitectura minimalista sin dependencias pesadas ni capas de abstracción ornamentales.
@@ -37,9 +37,21 @@ flowchart LR
 | :--- | :--- | :--- | :--- |
 | **`question`** | Cuestionar supuestos, clasificar requerimientos (`explicit`, `inferred`, `historical`, `security_constraint`). | `requirements_audit.json` | Auditoría de requerimientos completada sin supuestos huérfanos. |
 | **`delete`** | Detectar y podar código muerto, wrappers superfluos y herramientas no whitelisteadas. | `deletion_candidates.json`<br/>`diff.patch`<br/>`rollback_reference.json` | Generación de snapshot y diff de reversión hermético. |
-| **`simplify`** | Reducir complejidad ciclomática preservando contratos públicos e interfaces. | `contract_diff.json` | 0 violaciones de firmas o contratos públicos. |
+| **`simplify`** | Inventariar firmas e inferir tipos de retorno. | `contract_diff.json` | Inventario generado; la compatibilidad entre revisiones no se verifica. |
 | **`verify`** | Ejecutar suites de pruebas, tests de regresión y benchmarks de rendimiento. | `test_results.json`<br/>`benchmark.json`<br/>`runtime_evidence.json` | Status `PASS` en suite determinista (`pytest`). |
 | **`codify`** | Extraer reglas formales candidatas vinculadas a `evidence_id`. | `knowledge_candidate.yaml`<br/>`admission_record.json` | Candidato estructurado en estado `PENDING_REVIEW` para la Aduana. |
+
+Sin comparación entre revisiones, `interface_breaking_changes_detected` y
+`contract_analysis[].breaking_change` contienen `null` en el sobre JSON y en
+`contract_diff.json`. Los lectores deben tratarlo como indeterminado, no como
+cero rupturas ni como ausencia de una ruptura en esa firma.
+
+El estado final de una ejecución se lee del manifiesto `evidence_manifest.json`,
+verificado con `hardening-loop inspect`. La ejecución completa ya no registra
+`hardening_run_completed` ni `hardening_manifest_written` en el WAL local
+antes de publicar el manifiesto: una escritura fallida no es un éxito. El
+esquema y los eventos históricos siguen siendo legibles. La exportación
+PostHog desde un manifiesto no cambia.
 
 ---
 
@@ -123,19 +135,34 @@ Evidence artifacts successfully generated in evidence/run-001
 # Solo cuestionamiento y auditoría de requerimientos
 hardening-loop run --target src/ --phase question --output evidence/audit-01
 
-# Solo verificación de contratos y tests
-hardening-loop run --target src/ --phase verify --output evidence/audit-01
+# Solo verificaciones estáticas (no ejecuta las pruebas del objetivo)
+hardening-loop run --target src/ --phase verify --output evidence/verify-01
+hardening-loop inspect evidence/verify-01
 ```
 
-### 3. La Aduana de Conocimiento: Revisión y Admisión Humana
+Cada fase aislada y cada ciclo escriben un manifiesto terminal inspeccionable.
+Con `--json`, el ciclo devuelve el manifiesto y la fase aislada conserva su sobre.
+
+### 3. CODIFY y revisión local de propuestas
 
 ```bash
-# Aprobar y admitir una regla candidata con firma de revisor
+# Registrar una aceptación local (alternativa al rechazo)
 hardening-loop review evidence/run-001/knowledge_candidate.yaml --admit --reviewer "felipe-lead-architect" --notes "Validado contra política de seguridad"
 
-# Rechazar una regla con fundamento
+# O registrar un rechazo local (en lugar de aceptar)
 hardening-loop review evidence/run-001/knowledge_candidate.yaml --reject --reviewer "felipe-lead-architect" --notes "Falso positivo en entorno de pruebas"
 ```
+
+CODIFY propone reglas `PENDING_REVIEW` sólo a partir de observaciones de
+QUESTION, DELETE o VERIFY, con la referencia de la fase que produjo cada
+observación. Las recomendaciones de conservar la procedencia de los sobres y
+exigir revisión humana son criterios del método, no hallazgos automáticos.
+Ejecutar CODIFY sin fases previas no acredita candidatos.
+
+`validate` y `review` comprueban todo el lote antes de darlo por válido.
+La decisión se registra una sola vez en `knowledge_candidate.yaml.review.json`
+e incluye el SHA-256 del YAML original. No modifica el lote ni su manifiesto.
+La etiqueta de revisor es declarada y `--admit` no promueve ni publica reglas.
 
 ---
 
