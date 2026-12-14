@@ -9,6 +9,7 @@ import os
 import re
 import resource
 import sys
+import tempfile
 import time
 import uuid
 from typing import Any
@@ -147,6 +148,15 @@ def verify_manifest_integrity(manifest: dict[str, Any]) -> tuple[bool, str]:
     if actual != expected:
         return False, f"Manifest integrity hash mismatch: expected {expected}, calculated {actual}"
     return True, actual
+
+
+def read_manifest(path: str) -> tuple[dict[str, Any], str | None]:
+    """Read the writer's schema and return any integrity error for the caller to report."""
+    with open(path, encoding="utf-8") as source:
+        manifest = json.load(source)
+    _validate_manifest(manifest)
+    valid, detail = verify_manifest_integrity(manifest)
+    return manifest, None if valid else detail
 
 
 def _check_sha256_fields(event: dict[str, Any]) -> None:
@@ -485,14 +495,6 @@ class TelemetryEmitter:
             self.write_artifact(patch_path, artifact_type="patch")
 
         self._write_local_evidence()
-        # The manifest event must be part of telemetry.jsonl before its final hash
-        # is registered, but cannot carry the manifest hash without a circular dependency.
-        self._emit(
-            "hardening_manifest_written",
-            "PASS",
-            artifact_path="evidence_manifest.json",
-            artifact_type="manifest",
-        )
         self.wal.flush()
         self._register_artifact_hash(os.path.join(self.output_dir, "telemetry.jsonl"), "telemetry")
 
@@ -549,9 +551,31 @@ class TelemetryEmitter:
         manifest["integrity"]["manifest_hash"] = compute_manifest_hash(manifest)
         _validate_manifest(manifest)
         manifest_path = os.path.join(self.output_dir, "evidence_manifest.json")
-        with open(manifest_path, "w", encoding="utf-8") as manifest_file:
-            json.dump(manifest, manifest_file, indent=2, sort_keys=True)
-            manifest_file.write("\n")
+        temporary_path = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=self.output_dir,
+                prefix=".evidence_manifest.",
+                suffix=".tmp",
+                delete=False,
+            ) as manifest_file:
+                temporary_path = manifest_file.name
+                json.dump(manifest, manifest_file, indent=2, sort_keys=True)
+                manifest_file.write("\n")
+                manifest_file.flush()
+                os.fsync(manifest_file.fileno())
+            os.replace(temporary_path, manifest_path)
+        except BaseException as exc:
+            if temporary_path is not None:
+                try:
+                    os.unlink(temporary_path)
+                except FileNotFoundError:
+                    pass
+                except OSError as cleanup_exc:
+                    raise exc from cleanup_exc
+            raise
         return manifest
 
     def close(self) -> None:

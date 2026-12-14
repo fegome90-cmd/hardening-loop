@@ -8,17 +8,17 @@ import sys
 
 import yaml
 
-from .admission import KnowledgeAdmissionGate
+from .admission import KnowledgeAdmissionGate, validate_candidate_batch, write_review_receipt
 from .models import (
     AdmissionStatus,
     PhaseName,
     sha256_dict,
 )
 from .posthog_sink import PostHogSinkError, PostHogTelemetrySink
-from .runner import HardeningRunner, aggregate_final_status
+from .runner import HardeningRunner
 from .sandbox import PathSandboxError, assert_within_workspace
 from .schema_validator import SchemaValidationError, SchemaValidator
-from .telemetry import verify_manifest_integrity
+from .telemetry import EventValidationError, read_manifest
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -48,7 +48,9 @@ def build_parser() -> argparse.ArgumentParser:
     review_parser = subparsers.add_parser("review", help="Review a Knowledge Candidate in the Admission Gate")
     review_parser.add_argument("candidate_file", help="Path to knowledge_candidate.yaml file")
     decision_group = review_parser.add_mutually_exclusive_group(required=True)
-    decision_group.add_argument("--admit", action="store_true", help="Admit candidate into accepted knowledge")
+    decision_group.add_argument(
+        "--admit", action="store_true", help="Record a local acceptance decision; does not publish knowledge"
+    )
     decision_group.add_argument("--reject", action="store_true", help="Reject candidate")
     review_parser.add_argument("--reviewer", required=True, help="Identifier of the human/curator reviewer")
     review_parser.add_argument("--notes", default="", help="Review notes or justification")
@@ -128,37 +130,30 @@ def handle_run(args: argparse.Namespace) -> int:
 
         if args.phase == "all":
             envelopes = runner.run_all()
-            final_status = aggregate_final_status(envelopes)
-            if args.json:
-                manifest_path = os.path.join(output_dir, "evidence_manifest.json")
-                if not os.path.exists(manifest_path):
-                    print(f"Error: Canonical manifest '{manifest_path}' was not generated (fail-closed).", file=sys.stderr)
-                    return 1
-                with open(manifest_path, encoding="utf-8") as mf:
-                    print(mf.read().strip())
-            else:
-                for env in envelopes:
-                    print(
-                        f"[{env.phase.value.upper()}] Status: {env.status.value} | Output Hash: {env.output_hash[:12]}... | ID: {env.evidence_id}"
-                    )
-                if not args.quiet:
-                    print(f"Final State: {runner.work_unit.state.value}")
-                    print(f"Evidence artifacts successfully generated in {output_dir}")
         else:
-            phase_enum = PhaseName(args.phase)
-            env = runner.run_phase(phase_enum)
-            if args.json:
-                print(json.dumps(env.to_dict(), indent=2, sort_keys=True))
-            else:
+            envelopes = [runner.run_isolated(PhaseName(args.phase))]
+
+        manifest_path = os.path.join(output_dir, "evidence_manifest.json")
+        if not os.path.exists(manifest_path):
+            print(f"Error: Canonical manifest '{manifest_path}' was not generated (fail-closed).", file=sys.stderr)
+            return 1
+        manifest, integrity_error = read_manifest(manifest_path)
+        if integrity_error:
+            raise EventValidationError(integrity_error)
+
+        if args.json:
+            payload = manifest if args.phase == "all" else manifest["envelopes"][0]
+            print(json.dumps(payload, indent=2, sort_keys=True))
+        else:
+            for env in envelopes:
                 print(
                     f"[{env.phase.value.upper()}] Status: {env.status.value} | Output Hash: {env.output_hash[:12]}... | ID: {env.evidence_id}"
                 )
-                if not args.quiet:
-                    print(f"Final State: {runner.work_unit.state.value}")
-                    print(f"Evidence artifacts successfully generated in {output_dir}")
+            if not args.quiet:
+                print(f"Final State: {runner.work_unit.state.value}")
+                print(f"Evidence artifacts successfully generated in {output_dir}")
 
-        final_status = aggregate_final_status(runner.envelopes)
-        return 1 if final_status in ("FAIL", "BLOCKED", "ERROR") else 0
+        return 1 if manifest["final_status"] in ("FAIL", "BLOCKED", "ERROR") else 0
 
     except SchemaValidationError as e:
         print(f"Schema Validation Violation: {e}", file=sys.stderr)
@@ -183,18 +178,14 @@ def handle_review(args: argparse.Namespace) -> int:
         return 2
 
     try:
-        with open(file_path, encoding="utf-8") as f:
-            content = f.read()
-
-        raw_yaml = yaml.safe_load(content)
-        candidates_data = raw_yaml if isinstance(raw_yaml, list) else [raw_yaml]
+        with open(file_path, "rb") as f:
+            original = f.read()
+        candidates_data = validate_candidate_batch(yaml.safe_load(original.decode("utf-8")))
 
         decision = AdmissionStatus.ACCEPTED if args.admit else AdmissionStatus.REJECTED
         reviewed_candidates = []
-
-        for c_data in candidates_data:
-            yaml_str = yaml.dump(c_data, sort_keys=False)
-            candidate = KnowledgeAdmissionGate.load_candidate_yaml(yaml_str)
+        for candidate_data in candidates_data:
+            candidate = KnowledgeAdmissionGate.candidate_from_dict(candidate_data)
             reviewed = KnowledgeAdmissionGate.review_candidate(
                 candidate=candidate,
                 decision=decision,
@@ -203,22 +194,18 @@ def handle_review(args: argparse.Namespace) -> int:
             )
             reviewed_candidates.append(reviewed.to_dict())
 
-        # Write back updated candidate YAML
-        with open(file_path, "w", encoding="utf-8") as f:
-            yaml.dump(
-                reviewed_candidates if len(reviewed_candidates) > 1 else reviewed_candidates[0],
-                f,
-                sort_keys=False,
-                allow_unicode=True,
-            )
-
+        decision_file = file_path + ".review.json"
         review_result = {
             "decision": decision.value,
             "reviewer": args.reviewer,
             "notes": args.notes,
             "candidates_reviewed": len(reviewed_candidates),
             "candidates": reviewed_candidates,
+            "source_sha256": hashlib.sha256(original).hexdigest(),
+            "authority": "LOCAL_DECLARATION",
+            "decision_file": decision_file,
         }
+        write_review_receipt(decision_file, review_result)
 
         if args.json:
             print(json.dumps(review_result, indent=2, sort_keys=True))
@@ -228,7 +215,7 @@ def handle_review(args: argparse.Namespace) -> int:
             print(f"Decision: {decision.value}")
             print(f"Reviewer: {args.reviewer}")
             print(f"Candidates Reviewed: {len(reviewed_candidates)}")
-            print("Knowledge state successfully transitioned and persisted.")
+            print(f"Local decision saved to {decision_file}; candidate evidence unchanged.")
 
         return 0
 
@@ -254,8 +241,7 @@ def handle_inspect(args: argparse.Namespace) -> int:
         return 1
 
     try:
-        with open(manifest_path, encoding="utf-8") as f:
-            manifest = json.load(f)
+        manifest, integrity_error = read_manifest(manifest_path)
 
         expected_digest = manifest.get("canonical_manifest_digest")
         envelopes = manifest.get("envelopes", [])
@@ -264,14 +250,9 @@ def handle_inspect(args: argparse.Namespace) -> int:
         tamper_detected = False
         tamper_details: list[str] = []
 
-        # 1. Validate manifest against normative JSON schema (fail-closed)
-        SchemaValidator.validate_or_raise("hardening_loop_manifest.v0.2", manifest)
-
-        # 2. Cryptographically verify manifest integrity hash over the entire document
-        is_hash_valid, hash_msg = verify_manifest_integrity(manifest)
-        if not is_hash_valid:
+        if integrity_error:
             tamper_detected = True
-            tamper_details.append(hash_msg)
+            tamper_details.append(integrity_error)
 
         # 3. Validate each envelope against normative JSON Schema if present
         for env in envelopes:
@@ -371,7 +352,7 @@ def handle_inspect(args: argparse.Namespace) -> int:
 
         return 0 if not tamper_detected else 2
 
-    except SchemaValidationError as e:
+    except (SchemaValidationError, EventValidationError) as e:
         print(f"Schema Validation Violation during inspect: {e}", file=sys.stderr)
         return 2
     except Exception as e:
@@ -409,13 +390,15 @@ def handle_validate(args: argparse.Namespace) -> int:
                 schema_name = "knowledge_candidate"
             elif isinstance(payload, dict) and "work_unit_id" in payload:
                 schema_name = "work_unit"
-            elif isinstance(payload, list) and len(payload) > 0 and "rule_proposal" in payload[0]:
+            elif isinstance(payload, list):
                 schema_name = "knowledge_candidate"
-                payload = payload[0]  # validate first candidate in list
             else:
                 schema_name = "evidence_envelope"
 
-        SchemaValidator.validate_or_raise(schema_name, payload)
+        if schema_name == "knowledge_candidate":
+            validate_candidate_batch(payload)
+        else:
+            SchemaValidator.validate_or_raise(schema_name, payload)
 
         result = {
             "file": file_path,
@@ -455,9 +438,10 @@ def handle_telemetry(args: argparse.Namespace) -> int:
         return 1
 
     try:
-        with open(manifest_path, encoding="utf-8") as f:
-            manifest = json.load(f)
+        manifest, integrity_error = read_manifest(manifest_path)
 
+        if integrity_error:
+            raise EventValidationError(integrity_error)
         telemetry = manifest.get("runtime_telemetry", {})
         posthog_result = None
 

@@ -134,11 +134,12 @@ def test_cli_review_admit_and_reject():
         data = json.loads(f.getvalue().strip())
         assert data["decision"] == "ACCEPTED"
 
-        # Reject
+        # An independent input can be rejected without rewriting the previous decision.
+        rejected_input = shutil.copyfile(candidate_file, os.path.join(out_dir, "separate_candidate.yaml"))
         f2 = io.StringIO()
         with redirect_stdout(f2):
             exit_code = main(
-                ["review", candidate_file, "--reject", "--reviewer", "security-lead", "--notes", "Too broad", "-q"]
+                ["review", rejected_input, "--reject", "--reviewer", "security-lead", "--notes", "Too broad", "-q"]
             )
         assert exit_code == 0
     finally:

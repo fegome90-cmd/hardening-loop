@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import subprocess
 from typing import Any
@@ -169,6 +170,34 @@ class HardeningRunner:
             )
             self._emitter_run_started = True
 
+    def _codify_context(self) -> dict[str, list[dict[str, Any]]]:
+        """Derive observation inputs from this run, not from caller assertions."""
+        deletion_candidates: list[dict[str, Any]] = []
+        challenged_requirements: list[dict[str, Any]] = []
+        verify_failures: list[dict[str, Any]] = []
+        for env in self.envelopes:
+            if env.status not in (VerificationStatus.PASS, VerificationStatus.WARN):
+                continue
+            payload = env.canonical.artifact_payload
+            if env.phase == PhaseName.DELETE:
+                deletion_candidates.extend(
+                    {**item, "evidence_id": env.evidence_id} for item in payload.get("deletion_candidates", [])
+                )
+            elif env.phase == PhaseName.QUESTION:
+                for req in payload.get("requirements", []):
+                    if not req.get("justification_valid", True):
+                        challenged_requirements.append({**req, "evidence_id": env.evidence_id})
+            elif env.phase == PhaseName.VERIFY:
+                for chk in payload.get("test_results", {}).get("checks", []):
+                    if not chk.get("passed", True):
+                        verify_failures.append({**chk, "evidence_id": env.evidence_id})
+
+        return {
+            "deletion_candidates": deletion_candidates,
+            "challenged_requirements": challenged_requirements,
+            "verify_failures": verify_failures,
+        }
+
     def run_phase(self, phase_name: PhaseName, context: dict[str, Any] | None = None) -> EvidenceEnvelope:
         phase = self.phases.get(phase_name)
         if not phase:
@@ -183,30 +212,9 @@ class HardeningRunner:
         self.emitter.start_phase(phase_name.value)
 
         ctx = context.copy() if context else {}
-        ctx["evidence_ids"] = [e.evidence_id for e in self.envelopes]
 
-        deletion_candidates: list[dict[str, Any]] = []
-        challenged_requirements: list[dict[str, Any]] = []
-        verify_failures: list[dict[str, Any]] = []
-        for env in self.envelopes:
-            payload = env.canonical.artifact_payload
-            if env.phase == PhaseName.DELETE:
-                deletion_candidates.extend(payload.get("deletion_candidates", []))
-            elif env.phase == PhaseName.QUESTION:
-                for req in payload.get("requirements", []):
-                    if not req.get("justification_valid", True):
-                        challenged_requirements.append(req)
-            elif env.phase == PhaseName.VERIFY:
-                for chk in payload.get("test_results", {}).get("checks", []):
-                    if not chk.get("passed", True):
-                        verify_failures.append(chk)
-
-        if "deletion_candidates" not in ctx:
-            ctx["deletion_candidates"] = deletion_candidates
-        if "challenged_requirements" not in ctx:
-            ctx["challenged_requirements"] = challenged_requirements
-        if "verify_failures" not in ctx:
-            ctx["verify_failures"] = verify_failures
+        if phase_name == PhaseName.CODIFY:
+            ctx.update(self._codify_context())
 
         envelope = phase.run(self.target_path, ctx, self.output_dir)
         self.envelopes.append(envelope)
@@ -214,8 +222,8 @@ class HardeningRunner:
 
         # Extract telemetry metrics from payload
         payload = envelope.canonical.artifact_payload
-        loc_count = payload.get("total_lines_of_code", 0)
-        if not loc_count:
+        loc_count = payload.get("total_lines_of_code")
+        if loc_count is None:
             loc_count = count_target_loc(self.target_path)
         ast_nodes = payload.get("total_ast_nodes_visited", 0)
 
@@ -232,6 +240,10 @@ class HardeningRunner:
         # Write phase-specific canonical artifacts to output directory and register in emitter
         self._write_phase_artifacts(phase_name, envelope)
 
+        # Failed phases keep their evidence but cannot advance the work unit.
+        if envelope.status in (VerificationStatus.FAIL, VerificationStatus.BLOCKED):
+            return envelope
+
         # Handle state progression
         if phase_name == PhaseName.SIMPLIFY:
             if self.work_unit.state == HardeningState.AUDITING:
@@ -239,10 +251,7 @@ class HardeningRunner:
                     self.work_unit, HardeningState.PATCH_PROPOSED, reason="Audit and simplification complete"
                 )
         elif phase_name == PhaseName.VERIFY:
-            if (
-                envelope.status in (VerificationStatus.PASS, VerificationStatus.WARN)
-                and self.work_unit.state == HardeningState.PATCH_PROPOSED
-            ):
+            if self.work_unit.state == HardeningState.PATCH_PROPOSED:
                 StateMachine.transition(
                     self.work_unit,
                     HardeningState.VERIFIED,
@@ -250,7 +259,7 @@ class HardeningRunner:
                     if envelope.status == VerificationStatus.PASS
                     else "Verification passed with warnings",
                 )
-        elif phase_name == PhaseName.CODIFY:
+        elif phase_name == PhaseName.CODIFY and payload.get("candidates"):
             if self.work_unit.state == HardeningState.VERIFIED:
                 StateMachine.transition(
                     self.work_unit, HardeningState.KNOWLEDGE_CANDIDATE, reason="Knowledge candidates formulated"
@@ -327,19 +336,48 @@ class HardeningRunner:
             self.emitter.write_artifact(p2, artifact_type="evidence")
 
     def run_all(self) -> list[EvidenceEnvelope]:
-        """Executes all 5 hardening phases in sequence with strict Fail-Closed abort on error."""
-        git_ctx = self._cached_git_context
-        try:
-            self._ensure_run_started()
-
-            order = [
+        """Execute the five phases, stopping at the first failed or blocked phase."""
+        return self._run(
+            (
                 PhaseName.QUESTION,
                 PhaseName.DELETE,
                 PhaseName.SIMPLIFY,
                 PhaseName.VERIFY,
                 PhaseName.CODIFY,
-            ]
-            for phase in order:
+            )
+        )
+
+    def run_isolated(self, phase: PhaseName) -> EvidenceEnvelope:
+        """Execute one phase with the same terminal evidence as a full run."""
+        return self._run((phase,))[0]
+
+    def _run(self, phases: tuple[PhaseName, ...]) -> list[EvidenceEnvelope]:
+        git_ctx = self._cached_git_context
+        failure_attempted = False
+        failure_in_flight = False
+
+        def record_failure(**fields: Any) -> None:
+            nonlocal failure_attempted
+            if failure_attempted:
+                return
+            # An interrupted WAL append may already have reached the file.
+            failure_attempted = True
+            self.emitter.fail_run(
+                status="FAIL",
+                git_sha=git_ctx["git_sha"],
+                branch=git_ctx["branch"],
+                dirty_worktree=git_ctx["dirty_worktree"],
+                git_available=git_ctx.get("git_available", False),
+                runner_version=str(self.work_unit.metadata.get("runner_version", "0.3.0")),
+                config_hash=str(self.work_unit.metadata.get("execution_context_hash", sha256_text("cfg"))),
+                input_hash=self.work_unit.target_hash or sha256_text(""),
+                **fields,
+            )
+
+        try:
+            self._ensure_run_started()
+
+            for phase in phases:
                 env = self.run_phase(phase)
                 # Fail-closed (Ley VIII): abort immediately on critical/high verification failure
                 if env.status in (VerificationStatus.FAIL, VerificationStatus.BLOCKED):
@@ -348,45 +386,18 @@ class HardeningRunner:
             final_status = aggregate_final_status(self.envelopes)
 
             if final_status == "FAIL":
-                self.emitter.fail_run(
-                    status="FAIL",
-                    git_sha=git_ctx["git_sha"],
-                    branch=git_ctx["branch"],
-                    dirty_worktree=git_ctx["dirty_worktree"],
-                    git_available=git_ctx.get("git_available", False),
-                    runner_version=str(self.work_unit.metadata.get("runner_version", "0.3.0")),
-                    config_hash=str(self.work_unit.metadata.get("execution_context_hash", sha256_text("cfg"))),
-                    input_hash=self.work_unit.target_hash if self.work_unit.target_hash else sha256_text(""),
-                )
-            else:
-                self.emitter.complete_run(
-                    status=final_status,
-                    git_sha=git_ctx["git_sha"],
-                    branch=git_ctx["branch"],
-                    dirty_worktree=git_ctx["dirty_worktree"],
-                    git_available=git_ctx.get("git_available", False),
-                    runner_version=str(self.work_unit.metadata.get("runner_version", "0.3.0")),
-                    config_hash=str(self.work_unit.metadata.get("execution_context_hash", sha256_text("cfg"))),
-                    input_hash=self.work_unit.target_hash if self.work_unit.target_hash else sha256_text(""),
-                )
+                record_failure()
 
-            # Write unified evidence_manifest.json with single writer and verified integrity hash
+            # The published manifest, not a pre-write WAL event, confirms success.
             self._write_manifest(final_status)
             return self.envelopes
-        except Exception as exc:
+        except BaseException as exc:
+            failure_in_flight = True
+            if not isinstance(exc, Exception):
+                raise
             # Fail-closed terminal manifest and WAL event emission on unexpected exception
             try:
-                self.emitter.fail_run(
-                    status="FAIL",
-                    reason_class=exc.__class__.__name__,
-                    git_sha=git_ctx["git_sha"],
-                    branch=git_ctx["branch"],
-                    dirty_worktree=git_ctx["dirty_worktree"],
-                    git_available=git_ctx.get("git_available", False),
-                    runner_version=str(self.work_unit.metadata.get("runner_version", "0.3.0")),
-                    config_hash=str(self.work_unit.metadata.get("execution_context_hash", sha256_text("cfg"))),
-                    input_hash=self.work_unit.target_hash if self.work_unit.target_hash else sha256_text(""),
-                )
+                record_failure(reason_class=exc.__class__.__name__)
                 self._write_manifest("FAIL")
             except Exception as term_exc:
                 raise RuntimeError(
@@ -394,7 +405,12 @@ class HardeningRunner:
                 ) from exc
             raise
         finally:
-            self.emitter.close()
+            try:
+                self.emitter.close()
+            except Exception as close_exc:
+                if not failure_in_flight:
+                    raise
+                logging.getLogger(__name__).warning("WAL close also failed: %s", close_exc)
 
     def _write_manifest(self, final_status: str) -> dict[str, Any]:
         """Writes the canonical manifest with epistemic blocks, artifact hashes, and telemetry."""
